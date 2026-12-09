@@ -82,7 +82,9 @@ const CashierDashboard = ({ userData, handleLogout }) => {
 
   useEffect(() => {
     if (autoPrintOrderId) {
-      const orderToPrint = completedBills.find(b => b.id === autoPrintOrderId) || pendingBills.find(b => b.id === autoPrintOrderId);
+      const orderToPrint =
+        completedBills.find(b => b.id === autoPrintOrderId) ||
+        pendingBills.find(b => b.id === autoPrintOrderId || b.orders?.some(o => o.id === autoPrintOrderId));
       if (orderToPrint) {
         let subTotal, serviceCharge, vat, grandTotal;
         if (orderToPrint.is_session) {
@@ -128,7 +130,7 @@ const CashierDashboard = ({ userData, handleLogout }) => {
     try {
       const token = localStorage.getItem('access_token');
       const headers = { Authorization: `Bearer ${token}` };
-      const [resBills, resCompleted, resNotifications, resSettings, resTables] = await Promise.all([
+      const [resBills, resCompleted, resNotifications, resSettings, resTables] = await Promise.allSettled([
         axios.get(PENDING_BILLS_API, { headers }),
         axios.get(`${COMPLETED_BILLS_API}?start_date=${filterStartDate}&end_date=${filterEndDate}&limit=${filterLimit}`, { headers }),
         axios.get(NOTIFICATIONS_API, { headers }),
@@ -136,18 +138,30 @@ const CashierDashboard = ({ userData, handleLogout }) => {
         axios.get(TABLES_API, { headers })
       ]);
 
-      setPendingBills(resBills.data || []);
-      setCompletedBills(resCompleted.data || []);
-      syncNotifications(resNotifications.data || []);
-      const settingsData = Array.isArray(resSettings.data) ? resSettings.data[0] : resSettings.data;
-      setSettings(settingsData);
-      setTables(resTables.data || []);
-      calculateDashboardStats(resBills.data || [], resCompleted.data || []);
-
-      if (settingsData) {
-        setVatRate(settingsData.vat_enabled ? (settingsData.vat_percentage || 15) : 0);
-        setServiceRate(settingsData.service_charge_enabled ? (settingsData.service_charge_percentage || 10) : 0);
+      const nextPending = resBills.status === 'fulfilled' ? (resBills.value.data || []) : pendingBills;
+      const nextCompleted = resCompleted.status === 'fulfilled' ? (resCompleted.value.data || []) : completedBills;
+      if (resBills.status === 'fulfilled') {
+        setPendingBills(nextPending);
       }
+      if (resCompleted.status === 'fulfilled') {
+        setCompletedBills(nextCompleted);
+      }
+      if (resNotifications.status === 'fulfilled') {
+        syncNotifications(resNotifications.value.data || []);
+      }
+      if (resSettings.status === 'fulfilled') {
+        const settingsData = Array.isArray(resSettings.value.data) ? resSettings.value.data[0] : resSettings.value.data;
+        setSettings(settingsData);
+        if (settingsData) {
+          setVatRate(settingsData.vat_enabled ? (settingsData.vat_percentage || 15) : 0);
+          setServiceRate(settingsData.service_charge_enabled ? (settingsData.service_charge_percentage || 10) : 0);
+        }
+      }
+      if (resTables.status === 'fulfilled') {
+        const tData = resTables.value.data;
+        setTables(Array.isArray(tData) ? tData : (tData?.results || []));
+      }
+      calculateDashboardStats(nextPending, nextCompleted);
     } catch (err) { console.error("Initial load failed:", err); }
   };
 
@@ -155,15 +169,28 @@ const CashierDashboard = ({ userData, handleLogout }) => {
     try {
       const token = localStorage.getItem('access_token');
       const headers = { Authorization: `Bearer ${token}` };
-      const [resBills, resCompleted, resNotifications] = await Promise.all([
+      const [resBills, resCompleted, resNotifications] = await Promise.allSettled([
         axios.get(PENDING_BILLS_API, { headers }),
         axios.get(`${COMPLETED_BILLS_API}?start_date=${filterStartDate}&end_date=${filterEndDate}&limit=${filterLimit}`, { headers }),
         axios.get(NOTIFICATIONS_API, { headers }),
       ]);
-      setPendingBills(resBills.data || []);
-      setCompletedBills(resCompleted.data || []);
-      syncNotifications(resNotifications.data || []);
-      calculateDashboardStats(resBills.data || [], resCompleted.data || []);
+      const nextPending = resBills.status === 'fulfilled' ? (resBills.value.data || []) : pendingBills;
+      const nextCompleted = resCompleted.status === 'fulfilled' ? (resCompleted.value.data || []) : completedBills;
+      if (resBills.status === 'fulfilled') {
+        setPendingBills(nextPending);
+        setSelectedOrder(prev => {
+          if (!prev) return prev;
+          const match = nextPending.find(b => b.id === prev.id || (prev.session_id && b.session_id === prev.session_id));
+          return match || prev;
+        });
+      }
+      if (resCompleted.status === 'fulfilled') {
+        setCompletedBills(nextCompleted);
+      }
+      if (resNotifications.status === 'fulfilled') {
+        syncNotifications(resNotifications.value.data || []);
+      }
+      calculateDashboardStats(nextPending, nextCompleted);
     } catch (err) { console.error("Refresh failed:", err); }
   };
 
@@ -364,7 +391,8 @@ const CashierDashboard = ({ userData, handleLogout }) => {
     try {
       const token = localStorage.getItem('access_token');
       const headers = { Authorization: `Bearer ${token}` };
-      const orderId = order.is_session ? (order.orders?.[0]?.id || order.id) : order.id;
+      const eligibleOrder = order.orders?.find(o => ['bill_requested', 'served'].includes(o.status));
+      const orderId = order.is_session ? (eligibleOrder?.id || order.orders?.[0]?.id || order.id) : order.id;
       const res = await axios.post(`${API_BASE}orders/${orderId}/prepare-bill/`, {}, { headers });
       alert(res.data?.message || 'Bill prepared and waiter notified.');
       await fetchDataUpdate();
@@ -382,7 +410,8 @@ const CashierDashboard = ({ userData, handleLogout }) => {
     try {
       const token = localStorage.getItem('access_token');
       const headers = { Authorization: `Bearer ${token}` };
-      const orderId = order.is_session ? (order.orders?.[0]?.id || order.id) : order.id;
+      const eligibleOrder = order.orders?.find(o => ['bill_requested', 'served'].includes(o.status));
+      const orderId = order.is_session ? (eligibleOrder?.id || order.orders?.[0]?.id || order.id) : order.id;
       const res = await axios.post(
         `${API_BASE}orders/${orderId}/confirm-handover/`,
         {
@@ -730,7 +759,7 @@ const CashierDashboard = ({ userData, handleLogout }) => {
                                         Bill Requested
                                       </span>
                                     )}
-                                    {bill.is_bill_prepared && (
+                                    {(bill.is_bill_prepared || bill.bill_prepared_at) && (
                                       <span style={{ fontSize: '10px', fontWeight: 700, padding: '2px 6px', borderRadius: '4px', background: '#dbeafe', color: '#1d4ed8' }}>
                                         Bill Prepared
                                       </span>
@@ -847,7 +876,7 @@ const CashierDashboard = ({ userData, handleLogout }) => {
                               </div>
                             )}
 
-                            {!selectedOrder.is_bill_prepared ? (
+                            {!(selectedOrder.is_bill_prepared || selectedOrder.bill_prepared_at) ? (
                               <button
                                 onClick={() => handlePrepareBill(selectedOrder)}
                                 disabled={isBusy}
@@ -1911,6 +1940,22 @@ const styles = {
   filterRow: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 },
   filterInput: { padding: '6px 12px', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 13, outline: 'none' },
   filterSelect: { padding: '6px 12px', border: '1px solid #cbd5e1', borderRadius: 8, fontSize: 13, outline: 'none', background: '#fff' },
+  toastPopup: {
+    position: 'fixed',
+    top: 20,
+    right: 20,
+    zIndex: 1200,
+    background: '#0f172a',
+    color: '#fff',
+    padding: '14px 18px',
+    borderRadius: 14,
+    boxShadow: '0 20px 45px rgba(15,23,42,0.28)',
+    border: '1px solid rgba(148,163,184,0.25)',
+    maxWidth: 360,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+  },
   hiddenMobile: {},
 };
 

@@ -3,7 +3,7 @@ from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from hotel.models import Category, DiningSession, MenuItem, Order, OrderItem, RestaurantTable, CashHandover
+from hotel.models import Category, DiningSession, MenuItem, Notification, Order, OrderItem, RestaurantTable, CashHandover
 from users.models import User
 from apps.orders.services import create_order_idempotently, sync_order_financials
 from apps.finance.models import JournalEntry, JournalEntryItem
@@ -301,3 +301,103 @@ class RestaurantBillRequestAndHandoverTestCase(APITestCase):
         order2.refresh_from_db()
         self.assertEqual(order1.status, "bill_requested")
         self.assertEqual(order2.status, "bill_requested")
+
+    def test_bill_request_reaches_cashier_pending_bills_and_notifications(self):
+        """
+        Submitting a bill request must notify active cashiers and surface the bill
+        at the top of CashierPendingBillsView ahead of unrequested served orders.
+        """
+        table2 = RestaurantTable.objects.create(table_code="T-11", status="occupied")
+        served_only_order = self._create_order_for_waiter(self.waiter1, order_status="served", table=table2)
+        target_order = self._create_order_for_waiter(self.waiter1, order_status="served", table=self.table)
+
+        self.client.force_authenticate(user=self.waiter1)
+        res = self.client.post(f"/users/orders/{target_order.id}/request-bill/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        # Cashier notification must exist
+        self.assertTrue(
+            Notification.objects.filter(
+                user_id_ref=self.cashier.id,
+                message__contains=f"ORD-{target_order.id}",
+            ).exists()
+        )
+
+        # CashierPendingBillsView must include target_order sorted first with bill_requested status
+        self.client.force_authenticate(user=self.cashier)
+        pending_res = self.client.get("/users/cashier/pending-bills/")
+        self.assertEqual(pending_res.status_code, status.HTTP_200_OK)
+        self.assertGreaterEqual(len(pending_res.data), 2)
+        self.assertEqual(pending_res.data[0]["id"], target_order.id)
+        self.assertEqual(pending_res.data[0]["status"], "bill_requested")
+        self.assertIn("is_bill_prepared", pending_res.data[0])
+        self.assertFalse(pending_res.data[0]["is_bill_prepared"])
+        self.assertEqual(pending_res.data[1]["id"], served_only_order.id)
+
+    def test_retry_bill_request_syncs_later_served_round_and_renotifies_if_cleared(self):
+        """
+        Re-submitting a bill request on an already bill_requested order syncs any
+        newly served sibling orders in the session and re-notifies cashiers if needed.
+        """
+        session = DiningSession.objects.create(
+            table=self.table,
+            opened_by_id_ref=self.waiter1.id,
+            opened_by_username=self.waiter1.username,
+            status="active",
+        )
+        order1 = self._create_order_for_waiter(self.waiter1, order_status="bill_requested")
+        order1.session = session
+        order1.save()
+
+        order2 = self._create_order_for_waiter(self.waiter1, order_status="served")
+        order2.session = session
+        order2.save()
+
+        self.client.force_authenticate(user=self.waiter1)
+        res = self.client.post(f"/users/orders/{order1.id}/request-bill/")
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+
+        order2.refresh_from_db()
+        self.assertEqual(order2.status, "bill_requested")
+        self.assertTrue(
+            Notification.objects.filter(
+                user_id_ref=self.cashier.id,
+                message__contains=f"ORD-{order1.id}",
+            ).exists()
+        )
+
+    def test_multi_round_session_with_pending_round1_and_bill_requested_round2(self):
+        """
+        When Round 1 is still pending and Round 2 is bill_requested, CashierPendingBillsView
+        must use Round 2 as primary order id and PrepareBillView must succeed.
+        """
+        session = DiningSession.objects.create(
+            table=self.table,
+            opened_by_id_ref=self.waiter1.id,
+            opened_by_username=self.waiter1.username,
+            status="active",
+        )
+        order1 = self._create_order_for_waiter(self.waiter1, order_status="pending")
+        order1.session = session
+        order1.save()
+
+        order2 = self._create_order_for_waiter(self.waiter1, order_status="served")
+        order2.session = session
+        order2.save()
+
+        self.client.force_authenticate(user=self.waiter1)
+        res_req = self.client.post(f"/users/orders/{order2.id}/request-bill/")
+        self.assertEqual(res_req.status_code, status.HTTP_200_OK)
+
+        self.client.force_authenticate(user=self.cashier)
+        pending_res = self.client.get("/users/cashier/pending-bills/")
+        self.assertEqual(pending_res.status_code, status.HTTP_200_OK)
+        sess_bills = [b for b in pending_res.data if b.get("session_id") == session.id]
+        self.assertEqual(len(sess_bills), 1)
+        self.assertEqual(sess_bills[0]["id"], order2.id)
+        self.assertEqual(sess_bills[0]["status"], "bill_requested")
+
+        prep_res = self.client.post(f"/users/orders/{sess_bills[0]['id']}/prepare-bill/")
+        self.assertEqual(prep_res.status_code, status.HTTP_200_OK)
+        order2.refresh_from_db()
+        self.assertIsNotNone(order2.bill_prepared_at)
