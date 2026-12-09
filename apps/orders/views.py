@@ -687,9 +687,44 @@ class RequestBillView(APIView):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        # Idempotent retry: if already in bill_requested status, return 200 without error
+        # Idempotent retry: if already in bill_requested status, also sync any newly served
+        # sibling orders in the same dining session and notify cashiers if needed.
         if order.status == "bill_requested":
             sync_order_financials(order)
+            transitioned_siblings = False
+            if order.session:
+                with transaction.atomic():
+                    for other_ord in (
+                        order.session.orders.exclude(id=order.id)
+                        .select_for_update()
+                        .filter(status="served")
+                    ):
+                        updated_ord, did_transition = transition_order(order_id=other_ord.pk, to_status="bill_requested")
+                        sync_order_financials(updated_ord)
+                        if did_transition:
+                            transitioned_siblings = True
+
+            message = f"Bill requested for Table {order.table.table_code} (ORD-{order.id}). Please prepare bill."
+            cashiers = User.objects.filter(role="cashier", is_active=True)
+            already_notified = (
+                Notification.objects.filter(
+                    user_id_ref__in=cashiers.values_list("id", flat=True),
+                    message__contains=f"ORD-{order.id}",
+                    message__startswith="Bill requested",
+                ).exists()
+                if cashiers.exists()
+                else Notification.objects.filter(
+                    user_id_ref=request.user.id,
+                    message__contains=f"ORD-{order.id}",
+                    message__startswith="Bill requested",
+                ).exists()
+            )
+            if transitioned_siblings or not already_notified:
+                if cashiers.exists():
+                    notify_users(cashiers, message)
+                else:
+                    Notification.objects.create(user_id_ref=request.user.id, message=message)
+
             return Response({
                 "message": "Bill request sent successfully!",
                 "order_id": order.id,
@@ -755,10 +790,14 @@ class PrepareBillView(APIView):
             return Response({"error": f"Cannot prepare bill for {order.status} order."}, status=status.HTTP_400_BAD_REQUEST)
 
         if order.status not in ["served", "bill_requested"]:
-            return Response(
-                {"error": f"Cannot prepare bill for order in '{order.status}' status. Order must be served or bill requested first."},
-                status=status.HTTP_400_BAD_REQUEST,
+            has_eligible_session_order = bool(
+                order.session and order.session.orders.filter(status__in=["served", "bill_requested"]).exists()
             )
+            if not has_eligible_session_order:
+                return Response(
+                    {"error": f"Cannot prepare bill for order in '{order.status}' status. Order must be served or bill requested first."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
 
         with transaction.atomic():
             sync_order_financials(order)
@@ -1331,7 +1370,6 @@ class CashierPendingBillsView(APIView):
                 status__in=["bill_requested", "served"],
                 payment_status="pending",
                 session__isnull=False,
-                session__status="active",
             )
             .values_list("session_id", flat=True)
             .distinct()
@@ -1383,7 +1421,10 @@ class CashierPendingBillsView(APIView):
         consolidated_bills = []
 
         for sess_id, sess_orders in sessions_map.items():
-            primary_order = sess_orders[0]
+            primary_order = next(
+                (o for o in sess_orders if o.status == "bill_requested"),
+                next((o for o in sess_orders if o.status == "served"), sess_orders[0]),
+            )
             session_obj = primary_order.session
 
             all_items = []
@@ -1451,7 +1492,9 @@ class CashierPendingBillsView(APIView):
                 "payment_status": "pending",
                 "payment_method": primary_order.payment_method,
                 "payment_reference": primary_order.payment_reference,
-                "bill_prepared_at": primary_order.bill_prepared_at.isoformat() if getattr(primary_order, "bill_prepared_at", None) else None,
+                "bill_prepared_at": (
+                    next((o.bill_prepared_at.isoformat() for o in sess_orders if getattr(o, "bill_prepared_at", None)), None)
+                ),
                 "is_bill_prepared": session_bill_prepared,
                 "has_pending_handover": bool(session_handover),
                 "handover_id": session_handover.id if session_handover else None,
@@ -1464,7 +1507,11 @@ class CashierPendingBillsView(APIView):
 
         if standalone_orders:
             standalone_data = OrderSerializer(standalone_orders, many=True).data
+            for item in standalone_data:
+                item["is_bill_prepared"] = bool(item.get("bill_prepared_at"))
             consolidated_bills.extend(standalone_data)
+
+        consolidated_bills.sort(key=lambda b: 0 if b.get("status") == "bill_requested" else 1)
 
         return Response(consolidated_bills)
 

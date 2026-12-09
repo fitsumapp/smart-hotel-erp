@@ -766,9 +766,9 @@ function WaiterDashboard({ userData, handleLogout }) {
                               Serve All Ready ({readyItems.length}) ✓
                             </button>
                           )}
-                          {allServed && order.payment_status !== 'paid' && (
+                          {allServed && ['served', 'bill_requested'].includes(order.status) && order.payment_status !== 'paid' && (
                             <button style={styles.smallPrimary} onClick={() => requestBill(order.id)} disabled={isBusy}>
-                              Request Bill
+                              {order.status === 'bill_requested' ? 'Resend Bill Request' : 'Request Bill'}
                             </button>
                           )}
                           {(allServed || order.status === 'bill_requested') && order.payment_status !== 'paid' && (
